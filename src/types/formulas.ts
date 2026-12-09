@@ -199,9 +199,42 @@ export type FormulaFeegrantAllowanceGetter = (
   grantee: string
 ) => Promise<FeegrantAllowanceJson | undefined>
 
+/**
+ * Page size used by `getFeegrantAllowances` when no limit is given.
+ */
+export const FEEGRANT_ALLOWANCES_DEFAULT_LIMIT = 100
+
+/**
+ * Largest page `getFeegrantAllowances` will load. A single granter can have
+ * hundreds of thousands of grantees, so the getter never loads an unbounded
+ * set.
+ */
+export const FEEGRANT_ALLOWANCES_MAX_LIMIT = 1000
+
+export type FormulaFeegrantAllowancesPagination = {
+  /**
+   * Maximum number of allowances to return, between 1 and
+   * `FEEGRANT_ALLOWANCES_MAX_LIMIT`. Defaults to
+   * `FEEGRANT_ALLOWANCES_DEFAULT_LIMIT`.
+   */
+  limit?: number
+  /**
+   * Keyset cursor. Only allowances whose counterparty address (the grantee for
+   * `granted`, the granter for `received`) sorts strictly after this value are
+   * returned. Pass the counterparty of the last allowance of the previous page
+   * to get the next page.
+   */
+  startAfter?: string
+}
+
+/**
+ * Returns the latest active allowance for each counterparty of `address`,
+ * ordered by counterparty address ascending, one page at a time.
+ */
 export type FormulaFeegrantAllowancesGetter = (
   address: string,
-  type?: 'granted' | 'received'
+  type?: 'granted' | 'received',
+  pagination?: FormulaFeegrantAllowancesPagination
 ) => Promise<FeegrantAllowanceJson[] | undefined>
 
 export type FormulaFeegrantHasAllowanceGetter = (
