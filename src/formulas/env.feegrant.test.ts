@@ -99,36 +99,82 @@ describe('getFeegrantAllowances', () => {
     expect(fetched[0]).toHaveLength(FEEGRANT_ALLOWANCES_DEFAULT_LIMIT)
   })
 
-  it('applies LIMIT in SQL on top of the latest-per-pair and active filter', async () => {
+  type PlanNode = {
+    'Node Type': string
+    'Actual Rows'?: number
+    'Index Name'?: string
+    Plans?: PlanNode[]
+  }
+  const flattenPlan = (node: PlanNode): PlanNode[] => [
+    node,
+    ...(node.Plans ?? []).flatMap(flattenPlan),
+  ]
+
+  // Run EXPLAIN ANALYZE on the getter's query with sequential and bitmap scans
+  // disabled, as the fixture table is too small for the planner to prefer an
+  // index otherwise. Neither setting can remove a Sort the query shape needs.
+  const explainGetterQuery = async (
+    address: string,
+    type: 'granted' | 'received',
+    pagination: { limit: number; startAfter?: string }
+  ) => {
     const querySpy = vi.spyOn(FeegrantAllowance.sequelize!, 'query')
     const { env } = makeEnv(300)
-
-    await env.getFeegrantAllowances(BIG_GRANTER, 'granted', {
-      limit: 50,
-      startAfter: 'xion1grantee00100',
-    })
-
+    await env.getFeegrantAllowances(address, type, pagination)
     expect(querySpy).toHaveBeenCalledTimes(1)
     const [sql, options] = querySpy.mock.calls[0] as [string, any]
-    expect(sql).toMatch(/DISTINCT ON \("granter", "grantee"\)/)
+    querySpy.mockRestore()
+
+    const sequelize = FeegrantAllowance.sequelize!
+    await sequelize.query('ANALYZE "FeegrantAllowances"')
+    const plan = await sequelize.transaction(async (transaction) => {
+      await sequelize.query('SET LOCAL enable_seqscan = off', { transaction })
+      await sequelize.query('SET LOCAL enable_bitmapscan = off', {
+        transaction,
+      })
+      const [{ 'QUERY PLAN': result }] = (await sequelize.query(
+        `EXPLAIN (ANALYZE, FORMAT JSON) ${sql}`,
+        { bind: options.bind, type: QueryTypes.SELECT, transaction }
+      )) as [{ 'QUERY PLAN': [{ Plan: PlanNode }] }]
+      return result[0].Plan
+    })
+
+    return { sql, bind: options.bind, nodes: flattenPlan(plan) }
+  }
+
+  it('applies LIMIT in SQL on top of the latest-per-pair and active filter', async () => {
+    const { sql, bind, nodes } = await explainGetterQuery(
+      BIG_GRANTER,
+      'granted',
+      { limit: 50, startAfter: 'xion1grantee00100' }
+    )
+
+    expect(sql).toMatch(/DISTINCT ON \("grantee"\)/)
     expect(sql).toMatch(/WHERE "active" = true/)
     expect(sql).toMatch(/LIMIT \$4/)
     expect(sql).not.toMatch(/SELECT \*/)
-    expect(options.bind).toEqual([
-      BIG_GRANTER,
-      '300',
-      'xion1grantee00100',
-      '50',
-    ])
-    querySpy.mockRestore()
+    expect(bind).toEqual([BIG_GRANTER, '300', 'xion1grantee00100', '50'])
 
-    // The planner's top node is the LIMIT, so Postgres stops after one page
-    // instead of materializing the address's whole allowance set.
-    const [{ 'QUERY PLAN': plan }] = (await FeegrantAllowance.sequelize!.query(
-      `EXPLAIN (FORMAT JSON) ${sql}`,
-      { bind: options.bind, type: QueryTypes.SELECT }
-    )) as [{ 'QUERY PLAN': [{ Plan: { 'Node Type': string } }] }]
-    expect(plan[0].Plan['Node Type']).toBe('Limit')
+    // Postgres stops after one page: there is no Sort anywhere in the plan
+    // (a Sort above DISTINCT ON would consume every remaining row of the
+    // granter before LIMIT), and the index scan reads only about one page of
+    // rows instead of the granter's ~2,400 remaining rows.
+    expect(nodes[0]['Node Type']).toBe('Limit')
+    expect(nodes.map((node) => node['Node Type'])).not.toEqual(
+      expect.arrayContaining([expect.stringMatching(/Sort/)])
+    )
+    const scans = nodes.filter((node) => node['Index Name'])
+    expect(scans).toHaveLength(1)
+    expect(scans[0]['Actual Rows']).toBeGreaterThanOrEqual(50)
+    expect(scans[0]['Actual Rows']).toBeLessThan(150)
+  })
+
+  it('orders the received query by granter only', async () => {
+    const { sql } = await explainGetterQuery(BIG_GRANTEE, 'received', {
+      limit: 50,
+    })
+    expect(sql).toMatch(/DISTINCT ON \("granter"\)/)
+    expect(sql).toMatch(/ORDER BY "granter" ASC\s+LIMIT/)
   })
 
   it('pages through a large granter with no duplicates or gaps', async () => {

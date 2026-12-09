@@ -2140,12 +2140,19 @@ export const getEnv = ({
     const limitParam = `$${bind.length}`
 
     // The inner query picks the most recent event at or below this block for
-    // each granter-grantee pair (DISTINCT ON over the granter, grantee,
-    // blockHeight DESC index). The outer query keeps only active allowances and
-    // stops after one page, so at most `limit` rows ever leave the database,
-    // however many grants the address has. The active filter must run after
-    // DISTINCT ON: filtering first would surface an older active grant for a
-    // pair whose latest event is a revocation.
+    // each counterparty (DISTINCT ON). The outer query keeps only active
+    // allowances and applies LIMIT, so at most `limit` rows ever leave the
+    // database. The active filter must run after DISTINCT ON: filtering first
+    // would surface an older active grant for a pair whose latest event is a
+    // revocation.
+    //
+    // Both levels must be ordered by the counterparty column only. The address
+    // column is fixed by the WHERE clause, so the planner drops it from the
+    // inner sort order; ordering the outer query by (granter, grantee) would
+    // not match that and adds a Sort above DISTINCT ON that reads every
+    // remaining row of the address before LIMIT. Ordered by the counterparty,
+    // the granted side is a Limit over Unique over an index scan of the unique
+    // (granter, grantee, blockHeight DESC) index, which stops after one page.
     //
     // Only the columns needed for the JSON output and the dependency hook are
     // selected.
@@ -2166,15 +2173,15 @@ export const getEnv = ({
       `
       SELECT ${columns}
       FROM (
-        SELECT DISTINCT ON ("granter", "grantee") ${columns}
+        SELECT DISTINCT ON ("${counterpartyColumn}") ${columns}
         FROM "FeegrantAllowances"
         WHERE "${addressColumn}" = $1
           AND "blockHeight" <= $2
           ${startAfter !== undefined ? `AND "${counterpartyColumn}" > $3` : ''}
-        ORDER BY "granter" ASC, "grantee" ASC, "blockHeight" DESC
+        ORDER BY "${counterpartyColumn}" ASC, "blockHeight" DESC
       ) AS "latest"
       WHERE "active" = true
-      ORDER BY "granter" ASC, "grantee" ASC
+      ORDER BY "${counterpartyColumn}" ASC
       LIMIT ${limitParam}
       `,
       {

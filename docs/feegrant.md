@@ -84,7 +84,11 @@ counterparty address: the grantee for `granted`, the granter for `received`.
 A single granter can have hundreds of thousands of grantees, so this getter
 never loads an unbounded set. `limit` defaults to 100 and must be between 1
 and 1000. The latest-per-pair selection, the active filter and the `LIMIT` all
-run in SQL, so at most `limit` rows leave the database. `startAfter` is a
+run in SQL, so at most `limit` rows leave the database. For `granted`, Postgres
+reads the unique `(granter, grantee, blockHeight DESC)` index in order and
+stops after one page. For `received`, no index is ordered by granter for a
+fixed grantee, so Postgres sorts that grantee's rows before applying the limit;
+the API's memory is still bounded. `startAfter` is a
 keyset cursor: pass the counterparty address of the last allowance of the
 previous page. It returns `undefined` when the page is empty.
 
