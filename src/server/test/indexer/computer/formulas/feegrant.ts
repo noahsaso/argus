@@ -1,5 +1,5 @@
 import request from 'supertest'
-import { beforeEach, describe, it } from 'vitest'
+import { beforeEach, describe, expect, it } from 'vitest'
 
 import {
   BankStateEvent,
@@ -9,6 +9,18 @@ import {
   State,
   WasmTxEvent,
 } from '@/db'
+import {
+  BIG_GRANTEE,
+  BIG_GRANTER,
+  EXACT_GRANTER,
+  OTHER_GRANTER,
+  createLargeFeegrantFixture,
+  granteeAddress,
+} from '@/test/feegrant'
+import {
+  FEEGRANT_ALLOWANCES_DEFAULT_LIMIT,
+  FEEGRANT_ALLOWANCES_MAX_LIMIT,
+} from '@/types'
 
 import { app } from '../../app'
 import { ComputerTestOptions } from '../types'
@@ -302,6 +314,127 @@ export const loadFeegrantTests = (options: ComputerTestOptions) => {
               },
             },
           ])
+      })
+    })
+
+    describe('getFeegrantAllowances bounds and pagination', () => {
+      let expected: Awaited<
+        ReturnType<typeof createLargeFeegrantFixture>
+      >['expected']
+
+      beforeEach(async () => {
+        ;({ expected } = await createLargeFeegrantFixture())
+      })
+
+      const get = (path: string) =>
+        request(app.callback()).get(path).set('x-api-key', options.apiKey)
+
+      it('rejects an unpaginated request above the maximum with a pagination hint', async () => {
+        const granted = await get(
+          `/account/${BIG_GRANTER}/feegrant/allowances`
+        ).expect(400)
+        expect(granted.text).toContain(
+          `more than ${FEEGRANT_ALLOWANCES_MAX_LIMIT} granted allowances; use pagination`
+        )
+        expect(granted.text).toContain('`startAfter` (the grantee')
+
+        const received = await get(
+          `/account/${BIG_GRANTEE}/feegrant/allowances?type=received`
+        ).expect(400)
+        expect(received.text).toContain(
+          `more than ${FEEGRANT_ALLOWANCES_MAX_LIMIT} received allowances; use pagination`
+        )
+        expect(received.text).toContain('`startAfter` (the granter')
+      })
+
+      it('returns the full list unpaginated up to the maximum', async () => {
+        // 834 active allowances.
+        await get(`/account/${OTHER_GRANTER}/feegrant/allowances`)
+          .expect(200)
+          .expect(expected(OTHER_GRANTER, 'granted', 300))
+
+        // Exactly the maximum, followed by revoked grantees.
+        const exact = await get(
+          `/account/${EXACT_GRANTER}/feegrant/allowances?type=granted`
+        ).expect(200)
+        expect(exact.body).toHaveLength(FEEGRANT_ALLOWANCES_MAX_LIMIT)
+        expect(exact.body).toEqual(expected(EXACT_GRANTER, 'granted', 300))
+
+        // Before the revocations at block 200 there are 1005, so it is too
+        // many.
+        await get(
+          `/account/${EXACT_GRANTER}/feegrant/allowances?block=150:1640995250000`
+        ).expect(400)
+      })
+
+      it('pages through a large granter with limit and startAfter', async () => {
+        const all: any[] = []
+        let startAfter: string | undefined
+        for (let page = 0; page < 10; page++) {
+          const { body } = await get(
+            `/account/${BIG_GRANTER}/feegrant/allowances?limit=1000` +
+              (startAfter ? `&startAfter=${startAfter}` : '')
+          ).expect(200)
+          all.push(...body)
+          if (body.length < 1000) {
+            break
+          }
+          startAfter = body[body.length - 1].grantee
+        }
+
+        // 2250 active grantees: pages of 1000, 1000 and 250.
+        expect(all).toEqual(expected(BIG_GRANTER, 'granted', 300))
+        expect(new Set(all.map(({ grantee }) => grantee)).size).toBe(2250)
+      })
+
+      it('uses the default page size when only startAfter is given', async () => {
+        const { body } = await get(
+          `/account/${BIG_GRANTER}/feegrant/allowances?startAfter=${granteeAddress(
+            1000
+          )}`
+        ).expect(200)
+        const all = expected(BIG_GRANTER, 'granted', 300)
+        const start = all.findIndex(
+          ({ grantee }) => grantee > granteeAddress(1000)
+        )
+        expect(body).toEqual(
+          all.slice(start, start + FEEGRANT_ALLOWANCES_DEFAULT_LIMIT)
+        )
+      })
+
+      it('pages through the received side at a past block', async () => {
+        const first = await get(
+          `/account/${BIG_GRANTEE}/feegrant/allowances?type=received&limit=1000&block=150:1640995250000`
+        ).expect(200)
+        expect(first.body).toHaveLength(1000)
+        const second = await get(
+          `/account/${BIG_GRANTEE}/feegrant/allowances?type=received&limit=1000&block=150:1640995250000&startAfter=${first.body[999].granter}`
+        ).expect(200)
+        expect(second.body).toHaveLength(500)
+        expect([...first.body, ...second.body]).toEqual(
+          expected(BIG_GRANTEE, 'received', 150)
+        )
+      })
+
+      it('rejects invalid limits', async () => {
+        for (const limit of ['0', '1001', 'abc', '1.5', '-1']) {
+          const response = await get(
+            `/account/${BIG_GRANTER}/feegrant/allowances?limit=${limit}`
+          ).expect(400)
+          expect(response.text).toBe(
+            `limit must be an integer between 1 and ${FEEGRANT_ALLOWANCES_MAX_LIMIT}`
+          )
+        }
+      })
+
+      it('rejects block range queries', async () => {
+        await get(
+          `/account/${BIG_GRANTER}/feegrant/allowances?blocks=100:1640995200000..300:1640995400000`
+        )
+          .expect(400)
+          .expect(
+            'cannot compute dynamic formula over a range (compute it for a specific block/time instead)'
+          )
       })
     })
 

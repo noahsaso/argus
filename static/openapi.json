@@ -13533,7 +13533,7 @@
         "tags": [
           "account"
         ],
-        "summary": "retrieves all feegrant allowances for this account",
+        "summary": "retrieves the active feegrant allowances for this account, ordered by the other address (grantee for \"granted\", granter for \"received\"). Without `limit` or `startAfter`, all allowances are returned if there are at most 1000; otherwise the request fails and must be paginated. With `limit` or `startAfter`, one page is returned: pass the grantee (or granter for \"received\") of the last item as `startAfter` to get the next page, and stop once a page has fewer than `limit` items. Not available over block or time ranges.",
         "operationId": "feegrant_allowances_3014114",
         "parameters": [
           {
@@ -13564,6 +13564,26 @@
                 "granted",
                 "received"
               ]
+            },
+            "in": "query"
+          },
+          {
+            "name": "limit",
+            "description": "maximum number of allowances to return (default 100 when paginating, max 1000)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000
+            },
+            "in": "query"
+          },
+          {
+            "name": "startAfter",
+            "description": "return allowances whose grantee (or granter for \"received\") sorts after this address; set it to the last item of the previous page",
+            "required": false,
+            "schema": {
+              "type": "string"
             },
             "in": "query"
           }

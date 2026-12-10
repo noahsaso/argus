@@ -74,19 +74,36 @@ if (allowance?.active) {
 }
 ```
 
-#### `getFeegrantAllowances(address: string, type?: 'granted' | 'received')`
+#### `getFeegrantAllowances(address: string, type?: 'granted' | 'received', pagination?: { limit?: number; startAfter?: string })`
 
-Get all active allowances for an address (defaults to 'granted').
+Get one page of active allowances for an address (defaults to 'granted'). For
+each granter-grantee pair, only the most recent event at or below the block is
+considered, and it is returned only if it is active. Results are ordered by the
+counterparty address: the grantee for `granted`, the granter for `received`.
+
+A single granter can have hundreds of thousands of grantees, so this getter
+never loads an unbounded set. `limit` defaults to 100 and must be between 1
+and 1000. The latest-per-pair selection, the active filter and the `LIMIT` all
+run in SQL, so at most `limit` rows leave the database. For `granted`, Postgres
+reads the unique `(granter, grantee, blockHeight DESC)` index in order and
+stops after one page. For `received`, no index is ordered by granter for a
+fixed grantee, so Postgres sorts that grantee's rows before applying the limit;
+the API's memory is still bounded. `startAfter` is a
+keyset cursor: pass the counterparty address of the last allowance of the
+previous page. It returns `undefined` when the page is empty.
 
 ```typescript
-// Get all allowances granted by an address
+// First page of allowances granted by an address (up to 100)
 const granted = await env.getFeegrantAllowances('xion1granter...', 'granted')
 
-// Get all allowances received by an address
-const received = await env.getFeegrantAllowances('xion1grantee...', 'received')
+// Next page, 500 at a time
+const next = await env.getFeegrantAllowances('xion1granter...', 'granted', {
+  limit: 500,
+  startAfter: granted?.[granted.length - 1].grantee,
+})
 
-// Default behavior (granted)
-const defaultGranted = await env.getFeegrantAllowances('xion1granter...')
+// Allowances received by an address, paged by granter
+const received = await env.getFeegrantAllowances('xion1grantee...', 'received')
 ```
 
 #### `hasFeegrantAllowance(granter: string, grantee: string)`
@@ -103,6 +120,36 @@ if (hasAllowance) {
 }
 ```
 
+### 4. API: `account/feegrant/allowances`
+
+`GET /account/<address>/feegrant/allowances` returns a JSON array of
+allowances (the same shape as `getFeegrantAllowance`) in every mode.
+
+| Query parameter | Meaning |
+| --- | --- |
+| `type` | `granted` (default) or `received` |
+| `limit` | page size, 1 to 1000 (100 if only `startAfter` is given) |
+| `startAfter` | return allowances whose grantee (`granted`) or granter (`received`) sorts after this address |
+
+- **Without `limit` and `startAfter`** (the original API), the full list is
+  returned if the address has at most 1000 active allowances of that type.
+  Above that, the request fails with HTTP 400 and a message asking the caller
+  to paginate, instead of loading everything or returning a silently truncated
+  list.
+- **With `limit` or `startAfter`**, one page is returned. To get the next page,
+  pass the `grantee` (or `granter` for `received`) of the last item as
+  `startAfter`. A page with fewer than `limit` items is the last one.
+- Block and time range queries (`blocks=`, `times=`) are rejected for this
+  formula, because computing a range would preload every allowance event of
+  the address. Query a single block with `block=` instead.
+
+```sh
+# First page
+GET /account/xion1granter.../feegrant/allowances?limit=1000
+# Next page
+GET /account/xion1granter.../feegrant/allowances?limit=1000&startAfter=<last grantee>
+```
+
 ## Usage Examples
 
 ### Formula Environment Usage
@@ -112,7 +159,11 @@ if (hasAllowance) {
 export const myFormula: GenericFormula = {
   async compute(env) {
     // Check if address has any active allowances
-    const grantedAllowances = await env.getFeegrantAllowances('xion1granter...')
+    const grantedAllowances = await env.getFeegrantAllowances(
+      'xion1granter...',
+      'granted',
+      { limit: 1 }
+    )
 
     // Check specific allowance
     const hasAllowance = await env.hasFeegrantAllowance(
@@ -127,7 +178,7 @@ export const myFormula: GenericFormula = {
     )
 
     return {
-      totalGranted: grantedAllowances?.length || 0,
+      hasAnyGranted: !!grantedAllowances?.length,
       hasSpecificAllowance: hasAllowance,
       allowanceDetails: allowance,
     }

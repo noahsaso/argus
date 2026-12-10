@@ -18,7 +18,11 @@ import {
 } from '@/db'
 import { WasmCodeService } from '@/services/wasm-codes'
 import { BANK_HISTORY_CODE_IDS_KEYS } from '@/tracer/handlers/bank'
-import { DbType } from '@/types'
+import {
+  DbType,
+  FEEGRANT_ALLOWANCES_DEFAULT_LIMIT,
+  FEEGRANT_ALLOWANCES_MAX_LIMIT,
+} from '@/types'
 import type {
   Cache,
   Env,
@@ -35,6 +39,7 @@ import type {
   FormulaDateWithValueMatchGetter,
   FormulaExtractionGetter,
   FormulaExtractionsGetter,
+  FormulaFeegrantAllowancesGetter,
   FormulaGetter,
   FormulaMapGetter,
   FormulaPrefetch,
@@ -2094,10 +2099,24 @@ export const getEnv = ({
     return event.json
   }
 
-  const getFeegrantAllowances = async (
-    address: string,
-    type: 'granted' | 'received' = 'granted'
+  const getFeegrantAllowances: FormulaFeegrantAllowancesGetter = async (
+    address,
+    type = 'granted',
+    { limit = FEEGRANT_ALLOWANCES_DEFAULT_LIMIT, startAfter } = {}
   ) => {
+    if (type !== 'granted' && type !== 'received') {
+      throw new Error('type must be "granted" or "received"')
+    }
+    if (
+      !Number.isInteger(limit) ||
+      limit < 1 ||
+      limit > FEEGRANT_ALLOWANCES_MAX_LIMIT
+    ) {
+      throw new Error(
+        `limit must be an integer between 1 and ${FEEGRANT_ALLOWANCES_MAX_LIMIT}`
+      )
+    }
+
     const dependentKey = getDependentKey(
       FeegrantAllowance.dependentKeyNamespace,
       type === 'granted' ? address : '*',
@@ -2108,58 +2127,69 @@ export const getEnv = ({
       prefix: false,
     })
 
-    // Check cache.
-    const cachedEvents = cache.events[dependentKey]
-    const events =
-      // If undefined, we haven't tried to fetch them yet. If not undefined,
-      // either they exist or they don't (null).
-      cachedEvents !== undefined
-        ? ((cachedEvents ?? []) as FeegrantAllowance[])
-        : await FeegrantAllowance.findAll({
-            attributes: [
-              // DISTINCT ON is not directly supported by Sequelize, so we need
-              // to cast to unknown and back to string to insert this at the
-              // beginning of the query. This ensures we use the most recent
-              // version of each granter-grantee pair.
-              Sequelize.literal(
-                'DISTINCT ON("granter", "grantee") \'\''
-              ) as unknown as string,
-              // Include `id` so that Sequelize doesn't prepend it to the query
-              // before the DISTINCT ON, which must come first.
-              'id',
-              'granter',
-              'grantee',
-              'blockHeight',
-              'blockTimeUnixMs',
-              'blockTimestamp',
-              'allowanceData',
-              'allowanceType',
-              'active',
-            ],
-            where: {
-              ...(type === 'granted'
-                ? { granter: address }
-                : { grantee: address }),
-              blockHeight: blockHeightFilter,
-            },
-            order: [
-              // Needs to be first so we can use DISTINCT ON.
-              ['granter', 'ASC'],
-              ['grantee', 'ASC'],
-              ['blockHeight', 'DESC'],
-            ],
-          })
+    // The address column is fixed by the query, and the counterparty column is
+    // the one we page over.
+    const addressColumn = type === 'granted' ? 'granter' : 'grantee'
+    const counterpartyColumn = type === 'granted' ? 'grantee' : 'granter'
 
-    // Type-check. Should never happen assuming dependent key namespaces are
-    // unique across different event types.
-    if (events.some((event) => !(event instanceof FeegrantAllowance))) {
-      throw new Error('Incorrect event type.')
+    const bind: string[] = [address, block.height.toString()]
+    if (startAfter !== undefined) {
+      bind.push(startAfter)
     }
+    bind.push(limit.toString())
+    const limitParam = `$${bind.length}`
 
-    // Cache events, null if nonexistent.
-    if (cachedEvents === undefined) {
-      cache.events[dependentKey] = events.length ? events : null
-    }
+    // The inner query picks the most recent event at or below this block for
+    // each counterparty (DISTINCT ON). The outer query keeps only active
+    // allowances and applies LIMIT, so at most `limit` rows ever leave the
+    // database. The active filter must run after DISTINCT ON: filtering first
+    // would surface an older active grant for a pair whose latest event is a
+    // revocation.
+    //
+    // Both levels must be ordered by the counterparty column only. The address
+    // column is fixed by the WHERE clause, so the planner drops it from the
+    // inner sort order; ordering the outer query by (granter, grantee) would
+    // not match that and adds a Sort above DISTINCT ON that reads every
+    // remaining row of the address before LIMIT. Ordered by the counterparty,
+    // the granted side is a Limit over Unique over an index scan of the unique
+    // (granter, grantee, blockHeight DESC) index, which stops after one page.
+    //
+    // Only the columns needed for the JSON output and the dependency hook are
+    // selected.
+    const columns = [
+      'id',
+      'granter',
+      'grantee',
+      'blockHeight',
+      'blockTimeUnixMs',
+      'blockTimestamp',
+      'allowanceData',
+      'allowanceType',
+      'active',
+    ]
+      .map((column) => `"${column}"`)
+      .join(', ')
+    const events = await FeegrantAllowance.sequelize!.query(
+      `
+      SELECT ${columns}
+      FROM (
+        SELECT DISTINCT ON ("${counterpartyColumn}") ${columns}
+        FROM "FeegrantAllowances"
+        WHERE "${addressColumn}" = $1
+          AND "blockHeight" <= $2
+          ${startAfter !== undefined ? `AND "${counterpartyColumn}" > $3` : ''}
+        ORDER BY "${counterpartyColumn}" ASC, "blockHeight" DESC
+      ) AS "latest"
+      WHERE "active" = true
+      ORDER BY "${counterpartyColumn}" ASC
+      LIMIT ${limitParam}
+      `,
+      {
+        bind,
+        model: FeegrantAllowance,
+        mapToModel: true,
+      }
+    )
 
     // If no events found, return undefined.
     if (!events.length) {
@@ -2169,8 +2199,7 @@ export const getEnv = ({
     // Call hook.
     await onFetch?.(events)
 
-    // Filter only active allowances and return formatted objects.
-    return events.filter((event) => event.active).map((event) => event.json)
+    return events.map((event) => event.json)
   }
 
   const hasFeegrantAllowance = async (granter: string, grantee: string) => {
